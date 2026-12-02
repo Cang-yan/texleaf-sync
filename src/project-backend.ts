@@ -3,6 +3,7 @@ import type { TexleafConfig } from "./config.js";
 import { TexPageBackend } from "./texpage-backend.js";
 
 export interface ProjectBackend {
+  close?(): void;
   authenticate(): Promise<void>;
   projectName(projectId: string): Promise<string | undefined>;
   projectIdentity?(projectId: string): Promise<{ projectName: string; ownerKey?: string; versionNo?: string }>;
