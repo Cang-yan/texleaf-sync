@@ -200,48 +200,52 @@ export class SyncEngine {
     const config = await loadConfig(this.root);
     const backend = this.backendFactory(this.root, config);
     await withLock(resolveRepoPath(this.root, config.sync.lockFile), async () => {
-      requireNoConflicts(this.root);
-      requireCleanWorktree(this.root);
-      if (!dryRun) {
-        info("Running freshness pull before push...");
-        await backend.authenticate();
-        const remoteCommit = await this.importLatestSnapshot(config, backend, "overleaf: freshness snapshot");
-        const base = mergeBase(this.root, config.git.remoteBranch, currentBranch(this.root));
-        if (base === undefined || hasDiffBetween(this.root, base, config.git.remoteBranch)) {
-          mergeBranch(this.root, config.git.remoteBranch, false);
-          await this.writeMetadata(config.sync.lastRemoteSnapshotFile, remoteCommit);
-          throw new DirtyWorktreeError("Freshness pull staged remote changes. Review and commit them before push.");
-        }
-      }
-      const base = headCommit(this.root, config.git.remoteBranch);
-      const plan = await buildPushPlan(this.root, base, config.ignore.patterns);
-      console.log(formatPushPlan(plan));
-      if (dryRun || !plan.length) return;
-      await this.applyPushPlan(config, backend, plan);
-      const snapshot = await this.downloadSnapshot(config, backend);
       try {
-        const remote = await collectTreeHashes(snapshot, config.ignore.patterns);
-        const local = await this.localTreeHashes(config);
-        const diff = compareTrees(remote, local);
-        if (diff.added.length || diff.modified.length || diff.deleted.length) {
-          printTreeDiff(diff);
-          throw new TexleafError("Remote verification failed; sync metadata was not updated.");
+        requireNoConflicts(this.root);
+        requireCleanWorktree(this.root);
+        if (!dryRun) {
+          info("Running freshness pull before push...");
+          await backend.authenticate();
+          const remoteCommit = await this.importLatestSnapshot(config, backend, "overleaf: freshness snapshot");
+          const base = mergeBase(this.root, config.git.remoteBranch, currentBranch(this.root));
+          if (base === undefined || hasDiffBetween(this.root, base, config.git.remoteBranch)) {
+            mergeBranch(this.root, config.git.remoteBranch, false);
+            await this.writeMetadata(config.sync.lastRemoteSnapshotFile, remoteCommit);
+            throw new DirtyWorktreeError("Freshness pull staged remote changes. Review and commit them before push.");
+          }
         }
-        const verifiedLocalHead = headCommit(this.root);
-        const remoteCommit = await importSnapshotToBranch({
-          repo: this.root,
-          snapshotDir: snapshot,
-          branch: config.git.remoteBranch,
-          patterns: config.ignore.patterns,
-          message: "overleaf: snapshot after push",
-          additionalParent: verifiedLocalHead,
-          preserveIgnoredFrom: verifiedLocalHead
-        });
-        await this.writeMetadata(config.sync.lastSyncedFile, verifiedLocalHead);
-        await this.writeMetadata(config.sync.lastRemoteSnapshotFile, remoteCommit);
-        info("Push verification succeeded.");
+        const base = headCommit(this.root, config.git.remoteBranch);
+        const plan = await buildPushPlan(this.root, base, config.ignore.patterns);
+        console.log(formatPushPlan(plan));
+        if (dryRun || !plan.length) return;
+        await this.applyPushPlan(config, backend, plan);
+        const snapshot = await this.downloadSnapshot(config, backend);
+        try {
+          const remote = await collectTreeHashes(snapshot, config.ignore.patterns);
+          const local = await this.localTreeHashes(config);
+          const diff = compareTrees(remote, local);
+          if (diff.added.length || diff.modified.length || diff.deleted.length) {
+            printTreeDiff(diff);
+            throw new TexleafError("Remote verification failed; sync metadata was not updated.");
+          }
+          const verifiedLocalHead = headCommit(this.root);
+          const remoteCommit = await importSnapshotToBranch({
+            repo: this.root,
+            snapshotDir: snapshot,
+            branch: config.git.remoteBranch,
+            patterns: config.ignore.patterns,
+            message: "overleaf: snapshot after push",
+            additionalParent: verifiedLocalHead,
+            preserveIgnoredFrom: verifiedLocalHead
+          });
+          await this.writeMetadata(config.sync.lastSyncedFile, verifiedLocalHead);
+          await this.writeMetadata(config.sync.lastRemoteSnapshotFile, remoteCommit);
+          info("Push verification succeeded.");
+        } finally {
+          await fs.rm(snapshot, { recursive: true, force: true });
+        }
       } finally {
-        await fs.rm(snapshot, { recursive: true, force: true });
+        backend.close?.();
       }
     });
   }

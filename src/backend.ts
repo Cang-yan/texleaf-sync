@@ -23,6 +23,7 @@ import { warn, Progress } from "./log.js";
 import { normalizeHost } from "./platform.js";
 import { ensureSession } from "./session.js";
 import { normalizeProjectPath, safeExtractZip } from "./snapshot.js";
+import { bufferSocketMessages, isTransientSocketError, nextSocketMessage, socketIsUsable } from "./overleaf-socket.js";
 
 const textPollIntervalMs = 250;
 
@@ -38,6 +39,8 @@ export class OverleafBackend {
   private session?: AuthSession;
   private csrf?: { projectId: string; token: string };
   private tree?: Entity;
+  private connection?: { projectId: string; socket: WebSocket; event: JsonRecord };
+  private ackSequence = 0;
   readonly host: string;
 
   constructor(
@@ -49,6 +52,7 @@ export class OverleafBackend {
   }
 
   async authenticate(): Promise<void> {
+    this.close();
     if (!this.config.backend.sslVerify) {
       warn(`TLS certificate verification is disabled for ${this.host}.`);
     }
@@ -63,6 +67,13 @@ export class OverleafBackend {
       timeoutMs: this.config.backend.timeoutMs
     });
     this.session = session;
+  }
+
+  close(): void {
+    const socket = this.connection?.socket;
+    this.connection = undefined;
+    this.tree = undefined;
+    if (socket && socket.readyState !== WebSocket.CLOSED) socket.terminate();
   }
 
   async projectName(projectId: string): Promise<string | undefined> {
@@ -105,7 +116,7 @@ export class OverleafBackend {
 
   async writeTextFile(projectId: string, projectPath: string, content: string): Promise<void> {
     const normalized = normalizeProjectPath(projectPath);
-    const existing = await this.findEntity(projectId, normalized, true);
+    const existing = await this.findEntity(projectId, normalized);
     if (existing?.type === "doc") {
       await this.writeTextDocViaOt(projectId, existing, content);
       return;
@@ -137,17 +148,17 @@ export class OverleafBackend {
   }
 
   async deletePath(projectId: string, projectPath: string): Promise<void> {
-    const entity = await this.findEntity(projectId, projectPath, true);
+    const entity = await this.findEntity(projectId, projectPath);
     if (!entity) return;
     await this.request("DELETE", `/project/${projectId}/${entity.type}/${entity.id}`, {
       csrfProjectId: projectId,
       json: {}
     });
-    this.tree = undefined;
+    if (this.tree) detachEntity(this.tree, entity.id);
   }
 
   async movePath(projectId: string, oldPath: string, newPath: string): Promise<void> {
-    const entity = await this.findEntity(projectId, oldPath, true);
+    const entity = await this.findEntity(projectId, oldPath);
     if (!entity) throw new BackendError(`Cannot move missing remote path: ${oldPath}`);
     const normalized = normalizeProjectPath(newPath);
     const parentPath = path.posix.dirname(normalized);
@@ -167,7 +178,9 @@ export class OverleafBackend {
         json: { folder_id: parent.id, source: "editor" }
       });
     }
-    this.tree = undefined;
+    if (this.tree) detachEntity(this.tree, entity.id);
+    relocateEntity(entity, normalized);
+    parent.children.push(entity);
   }
 
   private async writeFile(projectId: string, projectPath: string, content: Buffer): Promise<void> {
@@ -176,8 +189,8 @@ export class OverleafBackend {
     const parent = await this.createFolder(projectId, parentPath === "." ? "" : parentPath);
     const existing = await this.findEntity(projectId, projectPath);
     if (!existing) {
-      await this.uploadNewFile(projectId, parent.id, parent.path, fileName, content);
-      this.tree = undefined;
+      const uploaded = await this.uploadNewFile(projectId, parent.id, parent.path, fileName, content);
+      parent.children.push(uploaded);
       return;
     }
     if (existing.type === "folder") throw new BackendError(`Cannot replace folder with file: ${projectPath}`);
@@ -198,7 +211,9 @@ export class OverleafBackend {
       csrfProjectId: projectId,
       json: {}
     });
-    this.tree = undefined;
+    if (this.tree) detachEntity(this.tree, existing.id);
+    relocateEntity(temp, projectPath);
+    parent.children.push(temp);
   }
 
   private async uploadNewFile(
@@ -239,7 +254,22 @@ export class OverleafBackend {
   }
 
   private async writeTextDocViaOt(projectId: string, entity: Entity, content: string): Promise<void> {
-    const { socket } = await this.openJoinedSocket(projectId);
+    // An acknowledgement can be lost after the server has applied the update.
+    // Rejoin and compare fresh content before retrying; never replay an old op.
+    const state: { baseline?: string } = {};
+    await this.withSocketRetry(
+      () => this.writeTextDocOnce(projectId, entity, content, state),
+      `updating ${entity.path}`
+    );
+  }
+
+  private async writeTextDocOnce(
+    projectId: string,
+    entity: Entity,
+    content: string,
+    state: { baseline?: string }
+  ): Promise<void> {
+    const { socket } = await this.openJoinedSocketOnce(projectId);
     try {
       const joined = await this.socketRpc(socket, 1, "joinDoc", [
         entity.id,
@@ -257,6 +287,12 @@ export class OverleafBackend {
       if (typeof version !== "number") throw new BackendError("Overleaf joinDoc returned an invalid document version.");
       if (otType !== "sharejs-text-ot") throw new BackendError(`Unsupported Overleaf text OT type: ${String(otType)}`);
       const current = lines.map((line) => decodeOverleafLine(line)).join("\n");
+      if (state.baseline !== undefined && current !== state.baseline && current !== content) {
+        throw new BackendError(
+          `Remote text changed while reconnecting for ${entity.path}. Pull and review before retrying.`
+        );
+      }
+      state.baseline ??= current;
       const op = textReplacementOperation(current, content);
       if (!op.length) return;
       for (const component of op) {
@@ -264,13 +300,18 @@ export class OverleafBackend {
           throw new BackendError(`Cannot safely insert non-BMP Unicode characters into ${entity.path}.`);
         }
       }
-      const applied = await this.socketRpc(socket, 2, "applyOtUpdate", [entity.id, { v: version, op }]);
+      const applied = await this.socketRpc(socket, 2, "applyOtUpdate", [entity.id, { doc: entity.id, v: version, op }]);
       if (applied.length && applied[0] !== null)
         throw new BackendError(`Overleaf rejected text update for ${entity.path}.`);
       await this.waitForTextContent(projectId, entity, content);
     } finally {
-      socket.close();
-      this.tree = undefined;
+      if (socketIsUsable(socket)) {
+        try {
+          await this.socketRpc(socket, 3, "leaveDoc", [entity.id]);
+        } catch {
+          this.close();
+        }
+      }
     }
   }
 
@@ -284,33 +325,49 @@ export class OverleafBackend {
     throw new BackendError(`Text update for ${entity.path} was acknowledged but did not converge.`);
   }
 
-  private async loadTree(projectId: string, refresh = false): Promise<Entity> {
-    if (this.tree && !refresh) return this.tree;
-    const { socket, event } = await this.openJoinedSocket(projectId);
-    try {
-      const project = recordAt(recordAt(event.args, 0), "project");
-      const rootFolders = project ? project.rootFolder : undefined;
-      if (!Array.isArray(rootFolders) || rootFolders.length !== 1) {
-        throw new BackendError("Malformed Overleaf project tree response.");
-      }
-      this.tree = entityFromSocketFolder(rootFolders[0] as JsonRecord, "");
-      return this.tree;
-    } finally {
-      socket.close();
+  private async loadTree(projectId: string): Promise<Entity> {
+    if (this.tree) return this.tree;
+    const { event } = await this.openJoinedSocket(projectId);
+    const project = recordAt(recordAt(event.args, 0), "project");
+    const rootFolders = project ? project.rootFolder : undefined;
+    if (!Array.isArray(rootFolders) || rootFolders.length !== 1) {
+      throw new BackendError("Malformed Overleaf project tree response.");
     }
+    this.tree = entityFromSocketFolder(rootFolders[0] as JsonRecord, "");
+    return this.tree;
   }
 
-  private async findEntity(projectId: string, projectPath: string, refresh = false): Promise<Entity | undefined> {
+  private async findEntity(projectId: string, projectPath: string): Promise<Entity | undefined> {
     const normalized = normalizeProjectPath(projectPath);
-    const root = await this.loadTree(projectId, refresh);
+    const root = await this.loadTree(projectId);
     if (!normalized) return root;
     return flatten(root).find((entity) => entity.path === normalized);
   }
 
   private async openJoinedSocket(projectId: string): Promise<{ socket: WebSocket; event: JsonRecord }> {
+    return await this.withSocketRetry(() => this.openJoinedSocketOnce(projectId), "connecting to Overleaf");
+  }
+
+  private async withSocketRetry<T>(operation: () => Promise<T>, label: string): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await operation();
+      } catch (error) {
+        if (attempt >= 3 || !isTransientSocketError(error)) throw error;
+        this.close();
+        warn(`Connection interrupted while ${label}; reconnecting (${attempt}/2)...`);
+        await new Promise((resolve) => setTimeout(resolve, attempt * 250));
+      }
+    }
+  }
+
+  private async openJoinedSocketOnce(projectId: string): Promise<{ socket: WebSocket; event: JsonRecord }> {
+    if (this.connection?.projectId === projectId && socketIsUsable(this.connection.socket)) return this.connection;
+    this.close();
     const socket = await this.openSocket(projectId);
     try {
       const event = await this.receiveSocketEvent(socket, "joinProjectResponse");
+      this.connection = { projectId, socket, event };
       return { socket, event };
     } catch (error) {
       socket.close();
@@ -334,12 +391,10 @@ export class OverleafBackend {
     const url = `${scheme}//${parsed.host}${parsed.pathname.replace(/\/$/, "")}/socket.io/1/websocket/${socketId}?${new URLSearchParams({ projectId })}`;
     const socket = new WebSocket(url, {
       headers: { Cookie: cookieHeader(session) },
-      rejectUnauthorized: this.config.backend.sslVerify
+      rejectUnauthorized: this.config.backend.sslVerify,
+      handshakeTimeout: this.config.backend.timeoutMs
     });
-    // One permanent error listener keeps a late failure from becoming an
-    // unhandled "error" event, and records it for the pending read.
-    socket.on("error", (error) => failSocket(socket, error));
-    socket.on("close", () => failSocket(socket, new BackendError("Overleaf socket closed unexpectedly.")));
+    bufferSocketMessages(socket);
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => reject(error);
       socket.once("open", () => {
@@ -351,7 +406,8 @@ export class OverleafBackend {
     return socket;
   }
 
-  private async socketRpc(socket: WebSocket, ackId: number, eventName: string, args: unknown[]): Promise<unknown[]> {
+  private async socketRpc(socket: WebSocket, _ackId: number, eventName: string, args: unknown[]): Promise<unknown[]> {
+    const ackId = ++this.ackSequence;
     socket.send(`5:${ackId}+::${JSON.stringify({ name: eventName, args })}`);
     const ackPrefix = `6:::${ackId}`;
     while (true) {
@@ -377,14 +433,7 @@ export class OverleafBackend {
   }
 
   private async receiveSocketLine(socket: WebSocket): Promise<string> {
-    while (true) {
-      const line = await nextSocketMessage(socket);
-      if (line.startsWith("2::")) {
-        socket.send("2::");
-        continue;
-      }
-      return line;
-    }
+    return await nextSocketMessage(socket, this.config.backend.timeoutMs);
   }
 
   private async request(
@@ -569,6 +618,19 @@ function flatten(root: Entity): Entity[] {
   return root.children.flatMap((child) => (child.type === "folder" ? [child, ...flatten(child)] : [child]));
 }
 
+function detachEntity(root: Entity, id: string): void {
+  root.children = root.children.filter((child) => child.id !== id);
+  for (const child of root.children) {
+    if (child.type === "folder") detachEntity(child, id);
+  }
+}
+
+function relocateEntity(entity: Entity, nextPath: string): void {
+  entity.name = path.posix.basename(nextPath);
+  entity.path = nextPath;
+  for (const child of entity.children) relocateEntity(child, joinProjectPath(nextPath, child.name));
+}
+
 function joinProjectPath(parent: string, name: string): string {
   return normalizeProjectPath(parent ? `${parent}/${name}` : name);
 }
@@ -577,30 +639,4 @@ function parseSocketEvent(line: string): JsonRecord | undefined {
   if (!line.startsWith("5:")) return undefined;
   const parsed: unknown = JSON.parse(line.slice(2).replace(/^:+/, ""));
   return isRecord(parsed) ? parsed : undefined;
-}
-
-const socketFailures = new WeakMap<WebSocket, Error>();
-
-function failSocket(socket: WebSocket, error: Error): void {
-  if (!socketFailures.has(socket)) socketFailures.set(socket, error);
-}
-
-async function nextSocketMessage(socket: WebSocket): Promise<string> {
-  const failure = socketFailures.get(socket);
-  if (failure) throw failure;
-  return await new Promise((resolve, reject) => {
-    const onMessage = (data: WebSocket.RawData) => cleanup(() => resolve(data.toString("utf8")));
-    const onError = (error: Error) => cleanup(() => reject(error));
-    const onClose = () =>
-      cleanup(() => reject(socketFailures.get(socket) ?? new BackendError("Overleaf socket closed unexpectedly.")));
-    const cleanup = (next: () => void) => {
-      socket.off("message", onMessage);
-      socket.off("error", onError);
-      socket.off("close", onClose);
-      next();
-    };
-    socket.once("message", onMessage);
-    socket.once("error", onError);
-    socket.once("close", onClose);
-  });
 }
